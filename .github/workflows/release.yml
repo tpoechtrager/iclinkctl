@@ -1,0 +1,44 @@
+name: Release
+
+# A tag such as v1.0 builds the Windows archive and publishes a release.
+# A manual run only builds it and keeps it as a workflow artifact.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make g++ mingw-w64 p7zip-full curl \
+            pkg-config libusb-1.0-0-dev
+          # std::thread needs the POSIX thread variant of MinGW.
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ \
+            /usr/bin/x86_64-w64-mingw32-g++-posix
+
+      - name: Test
+        run: make test
+
+      - name: Build archive
+        run: sh scripts/release.sh "$GITHUB_REF_NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iclinkctl-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip --generate-notes
