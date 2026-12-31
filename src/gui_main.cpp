@@ -1,6 +1,7 @@
 // Copyright 2026 Thomas Poechtrager
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "emergency.h"
 #include "iclinkctl.h"
 #include "schedule.h"
 
@@ -18,6 +19,7 @@
 #include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <powrprof.h>
 #include <shellapi.h>
 
 namespace {
@@ -39,6 +41,7 @@ static const UINT TrayIconID = 1;
 static const UINT MenuOpen = 100;
 static const UINT MenuExit = 101;
 static const UINT MenuRefreshBase = 200;
+static const UINT MenuActionBase = 300;
 
 static const DWORD MainStyle =
   WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -46,7 +49,7 @@ static const DWORD DialogStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
 static const int MainWidth = 544;
 static const int MainHeight = 472;
 static const int DialogWidth = 384;
-static const int DialogHeight = 300;
+static const int DialogHeight = 414;
 
 static const unsigned RefreshIntervals[] = {250, 500, 1000, 2000};
 static const unsigned RPMTolerance = 150;
@@ -56,6 +59,12 @@ static const std::chrono::seconds StaleLimit(10);
 static const std::chrono::seconds ConnectRetry(5);
 /* A recovery may rewrite the hub configuration, so keep attempts apart. */
 static const std::chrono::seconds RecoveryCooldown(90);
+static const std::chrono::seconds FullSpeedDelay(3);
+static const std::chrono::seconds FullSpeedRetry(30);
+static const std::chrono::seconds CriticalDelay(10);
+/* Still hot this long after an action: act again. */
+static const std::chrono::minutes CriticalRepeat(5);
+static const DWORD ShutdownTimeout = 30;
 
 /* Client coordinates of every control, shared by painting and hit testing. */
 static const RECT GearArea = {484, 20, 520, 56};
@@ -81,8 +90,22 @@ static const RECT AutostartBox = {24, 208, 42, 226};
 static const RECT TrayHit = {24, 134, 376, 164};
 static const RECT TopmostHit = {24, 168, 376, 198};
 static const RECT AutostartHit = {24, 202, 376, 232};
-static const RECT CancelButton = {168, 248, 258, 282};
-static const RECT SaveButton = {270, 248, 360, 282};
+static const RECT FullSpeedBox = {24, 282, 42, 300};
+static const RECT FullSpeedHit = {24, 276, 376, 306};
+static const RECT ActionField = {200, 314, 360, 346};
+static const RECT CancelButton = {168, 362, 258, 396};
+static const RECT SaveButton = {270, 362, 360, 396};
+
+/* Stored in the registry; do not renumber. */
+enum CriticalAction {
+  ACTION_NONE,
+  ACTION_SHUTDOWN,
+  ACTION_STANDBY
+};
+
+static const wchar_t *const ActionNames[] = {
+  L"Do nothing", L"Shut down", L"Standby"
+};
 
 enum Field {
   NO_FIELD,
@@ -118,6 +141,9 @@ struct Shared {
   std::atomic<unsigned> timedEnd;
   std::atomic<unsigned> timedPercent;
   std::atomic<unsigned> targetPercent;
+  std::atomic<bool> fullSpeedGuard;
+  std::atomic<bool> emergency;
+  std::atomic<unsigned> criticalAction;
   std::atomic<unsigned> updateInterval;
   std::atomic<unsigned> temperature;
   std::atomic<unsigned> rpm;
@@ -150,6 +176,8 @@ struct SettingsDialog {
   bool minimizeToTray;
   bool alwaysOnTop;
   bool autostart;
+  bool fullSpeedGuard;
+  unsigned criticalAction;
 };
 
 unsigned readSetting(const wchar_t *name, unsigned fallback,
@@ -197,6 +225,9 @@ void loadSettings(Gui *gui) {
   gui->alwaysOnTop = readSetting(L"AlwaysOnTop", 1, 1) != 0;
   gui->autostart = autostartEnabled();
   shared.holdTarget.store(readSetting(L"HoldTarget", 1, 1) != 0);
+  shared.fullSpeedGuard.store(readSetting(L"FullSpeedGuard", 1, 1) != 0);
+  shared.criticalAction.store(
+    readSetting(L"CriticalAction", ACTION_NONE, ACTION_STANDBY));
   shared.timedMode.store(readSetting(L"TimedMode", 0, 1) != 0);
   shared.timedStart.store(readSetting(L"TimedStart", 22 * 60, 24 * 60 - 1));
   shared.timedEnd.store(readSetting(L"TimedEnd", 7 * 60, 24 * 60 - 1));
@@ -318,13 +349,81 @@ bool timedWindowOpen(const Shared &shared) {
     shared.timedStart.load(), shared.timedEnd.load());
 }
 
+/*
+ * Shutdown forces applications to close, since a hung one must not keep a hot
+ * machine running. It can be aborted with `shutdown /a` during the timeout.
+ */
+bool runCriticalAction(unsigned action) {
+  HANDLE token;
+  if (!OpenProcessToken(GetCurrentProcess(),
+                        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+    return false;
+  TOKEN_PRIVILEGES privileges = {};
+  privileges.PrivilegeCount = 1;
+  privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  if (LookupPrivilegeValueW(nullptr, L"SeShutdownPrivilege",
+                            &privileges.Privileges[0].Luid))
+    AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr);
+  CloseHandle(token);
+
+  if (action == ACTION_STANDBY)
+    return SetSuspendState(FALSE, FALSE, FALSE) != 0;
+  wchar_t message[] =
+    L"iclinkctl: the coolant is at 60 \u00B0C or more. "
+    L"Run \"shutdown /a\" to abort.";
+  return InitiateSystemShutdownExW(
+    nullptr, message, ShutdownTimeout, /*bForceAppsClosed=*/TRUE,
+    /*bRebootAfterShutdown=*/FALSE,
+    SHTDN_REASON_MAJOR_HARDWARE | SHTDN_REASON_FLAG_PLANNED) != 0;
+}
+
 struct Link {
+  Link()
+    : errors(0),
+      fullSpeed(iclinkctl::FullSpeedTemperature, iclinkctl::FullSpeedRelease,
+                FullSpeedDelay),
+      critical(iclinkctl::CriticalTemperature, iclinkctl::CriticalRelease,
+               CriticalDelay),
+      acted(false) {}
+
   iclinkctl::Hub hub;
   Clock::time_point lastTemperature;
   Clock::time_point lastRPM;
   Clock::time_point lastPost;
   unsigned errors;
+  iclinkctl::TemperatureLatch fullSpeed;
+  iclinkctl::TemperatureLatch critical;
+  Clock::time_point lastAction;
+  bool acted;
 };
+
+/* Runs for every sample, so that a speed ramp does not delay the guards. */
+void checkTemperature(Gui *gui, Link *link, unsigned temperature) {
+  Shared &shared = gui->shared;
+  const Clock::time_point now = Clock::now();
+
+  bool emergency = false;
+  if (shared.fullSpeedGuard.load())
+    emergency = link->fullSpeed.update(temperature, now);
+  else
+    link->fullSpeed.reset();
+  if (shared.emergency.exchange(emergency) != emergency)
+    PostMessageW(gui->window,
+                 emergency ? MessageShow : MessageRefresh, 0, 0);
+
+  const unsigned action = shared.criticalAction.load();
+  if (action == ACTION_NONE) {
+    link->critical.reset();
+    return;
+  }
+  if (!link->critical.update(temperature, now)
+      || (link->acted && now - link->lastAction < CriticalRepeat))
+    return;
+  link->acted = true;
+  link->lastAction = now;
+  if (!runCriticalAction(action))
+    setStatus(gui, "coolant critical; shutdown or standby failed");
+}
 
 /* Poll once and publish the sample. Returns false on a transport error. */
 bool pollDevice(Gui *gui, Link *link, std::string *error) {
@@ -341,6 +440,7 @@ bool pollDevice(Gui *gui, Link *link, std::string *error) {
     if (quantity == iclinkctl::TEMPERATURE) {
       gui->shared.temperature.store(frame.value);
       link->lastTemperature = now;
+      checkTemperature(gui, link, frame.value);
     } else if (quantity == iclinkctl::ROTATION) {
       gui->shared.rpm.store(frame.value);
       link->lastRPM = now;
@@ -374,6 +474,9 @@ bool writePump(Gui *gui, Link *link, unsigned percent) {
     while (!shared.stopping.load() && Clock::now() < settled) {
       if (!pollDevice(gui, link, &error))
         Sleep(200);
+      /* Do not finish a slower ramp first. */
+      if (percent < 100 && shared.emergency.load())
+        return true;
     }
     if (shared.stopping.load())
       return true;
@@ -404,12 +507,15 @@ bool writePump(Gui *gui, Link *link, unsigned percent) {
 void workerMain(Gui *gui) {
   Shared &shared = gui->shared;
   Link link;
-  link.errors = 0;
+  Clock::time_point nextFullSpeed;
   Clock::time_point nextConnect = Clock::now();
   Clock::time_point nextRecovery = Clock::now();
   Clock::time_point mismatchSince;
-  /* Persisted so that a restart after the window still restores the speed. */
-  bool timedApplied = readSetting(L"TimedApplied", 0, 1) != 0;
+  /*
+   * Set while the timer or the temperature guard overrides the target.
+   * Persisted so that a restart afterwards still restores the speed.
+   */
+  bool overridden = readSetting(L"TimedApplied", 0, 1) != 0;
   unsigned timedWritten = UnknownPercent;
   bool holdSuspended = false;
 
@@ -467,7 +573,7 @@ void workerMain(Gui *gui) {
       continue;
 
     /* The device does not report its setting, so estimate it once. */
-    if (shared.targetPercent.load() == UnknownPercent && !timedApplied) {
+    if (shared.targetPercent.load() == UnknownPercent && !overridden) {
       shared.targetPercent.store(roundedPercent(rpm));
       writeSetting(L"TargetPercent", shared.targetPercent.load());
     }
@@ -475,21 +581,35 @@ void workerMain(Gui *gui) {
 
     shared.busy.store(true);
     const int request = shared.request.exchange(-1);
-    if (timed) {
+    if (shared.emergency.load()) {
+      if (!overridden) {
+        overridden = true;
+        writeSetting(L"TimedApplied", 1);
+      }
+      timedWritten = UnknownPercent;
+      if (!matchesPercent(rpm, 100) && now >= nextFullSpeed) {
+        writePump(gui, &link, 100);
+        nextFullSpeed = Clock::now() + FullSpeedRetry;
+      }
+    } else if (timed) {
       const unsigned wanted = shared.timedPercent.load();
       if (wanted != timedWritten) {
-        timedApplied = true;
+        overridden = true;
         writeSetting(L"TimedApplied", 1);
         writePump(gui, &link, wanted);
         /* Do not retry a failed value in a loop; the pump is at 100%. */
         timedWritten = wanted;
       }
-    } else if (timedApplied) {
+    } else if (overridden) {
       holdSuspended =
         !writePump(gui, &link, target == UnknownPercent ? 100 : target);
-      timedApplied = false;
+      /* An interrupted restore has to be repeated after the emergency. */
+      if (!shared.emergency.load()) {
+        overridden = false;
+        writeSetting(L"TimedApplied", 0);
+      }
       timedWritten = UnknownPercent;
-      writeSetting(L"TimedApplied", 0);
+      nextFullSpeed = Clock::time_point();
     } else if (request >= 0) {
       const unsigned percent = static_cast<unsigned>(request);
       shared.targetPercent.store(percent);
@@ -654,8 +774,9 @@ void paintMain(Gui *gui, HDC dc) {
   drawBox(dc, RPMCard, 12, theme.card, theme.border);
   drawText(dc, L"COOLANT", RECT{44, 94, 240, 114}, 13, FW_SEMIBOLD,
            theme.secondary);
+  const bool emergency = shared.emergency.load();
   drawText(dc, temperatureText.str(), RECT{44, 118, 250, 160}, 34,
-           FW_SEMIBOLD, theme.text);
+           FW_SEMIBOLD, emergency ? RGB(232, 72, 72) : theme.text);
   drawText(dc, L"PUMP SPEED", RECT{300, 94, 500, 114}, 13, FW_SEMIBOLD,
            theme.secondary);
   drawText(dc, rpmText.str(), RECT{300, 118, 510, 160}, 34, FW_SEMIBOLD,
@@ -664,7 +785,7 @@ void paintMain(Gui *gui, HDC dc) {
   const bool connected = shared.connected.load();
   const bool busy = shared.busy.load() || shared.request.load() >= 0;
   const bool timed = shared.timedRunning.load();
-  const bool enabled = connected && !busy && !timed;
+  const bool enabled = connected && !busy && !timed && !emergency;
   const COLORREF sliderColor = enabled ? theme.accent : theme.secondary;
 
   drawBox(dc, PumpCard, 12, theme.card, theme.border);
@@ -688,6 +809,7 @@ void paintMain(Gui *gui, HDC dc) {
            theme.text);
   const wchar_t *apply =
     !connected ? L"Not connected"
+    : emergency ? L"Too hot: 100%"
     : busy ? L"Applying..."
     : timed ? L"Locked by timer" : L"Apply pump speed";
   drawButton(dc, ApplyButton, apply, /*primary=*/true, enabled, theme);
@@ -752,6 +874,19 @@ void paintSettings(SettingsDialog *dialog, HDC dc) {
   drawText(dc, L"Start with Windows, minimized to tray",
            RECT{52, 202, 376, 232}, 15, FW_NORMAL, theme.text);
 
+  drawText(dc, L"Coolant emergency", RECT{24, 244, 360, 270}, 18,
+           FW_SEMIBOLD, theme.text);
+  drawCheckbox(dc, FullSpeedBox, dialog->fullSpeedGuard, theme);
+  drawText(dc, L"Full pump speed at 55 \u00B0C",
+           RECT{52, 276, 376, 306}, 15, FW_NORMAL, theme.text);
+  drawText(dc, L"At 60 \u00B0C", RECT{24, 314, 190, 346}, 15, FW_NORMAL,
+           theme.text);
+  drawBox(dc, ActionField, 8, theme.card, theme.border);
+  drawText(dc, ActionNames[dialog->criticalAction],
+           RECT{212, 314, 320, 346}, 15, FW_NORMAL, theme.text);
+  drawText(dc, L"\u25BC", RECT{326, 314, 352, 346}, 11, FW_NORMAL,
+           theme.secondary, DT_CENTER);
+
   drawButton(dc, CancelButton, L"Cancel", /*primary=*/false,
              /*enabled=*/true, theme);
   drawButton(dc, SaveButton, L"Save", /*primary=*/true,
@@ -793,12 +928,30 @@ unsigned chooseRefresh(HWND owner, unsigned current) {
          ? RefreshIntervals[selected - MenuRefreshBase] : current;
 }
 
+unsigned chooseAction(HWND owner, unsigned current) {
+  HMENU menu = CreatePopupMenu();
+  for (UINT i = 0; i < ARRAYSIZE(ActionNames); ++i) {
+    const UINT flags = MF_STRING | (i == current ? MF_CHECKED : 0);
+    AppendMenuW(menu, flags, MenuActionBase + i, ActionNames[i]);
+  }
+  POINT point = {ActionField.left, ActionField.bottom};
+  ClientToScreen(owner, &point);
+  const UINT selected = TrackPopupMenu(
+    menu, TPM_RETURNCMD, point.x, point.y, 0, owner, nullptr);
+  DestroyMenu(menu);
+  return selected >= MenuActionBase ? selected - MenuActionBase : current;
+}
+
 void saveDialog(SettingsDialog *dialog) {
   Gui *gui = dialog->gui;
   gui->shared.updateInterval.store(dialog->interval);
   gui->minimizeToTray = dialog->minimizeToTray;
   gui->alwaysOnTop = dialog->alwaysOnTop;
   gui->autostart = dialog->autostart;
+  gui->shared.fullSpeedGuard.store(dialog->fullSpeedGuard);
+  gui->shared.criticalAction.store(dialog->criticalAction);
+  writeSetting(L"FullSpeedGuard", dialog->fullSpeedGuard ? 1 : 0);
+  writeSetting(L"CriticalAction", dialog->criticalAction);
   writeSetting(L"UpdateInterval", dialog->interval);
   writeSetting(L"MinimizeToTray", dialog->minimizeToTray ? 1 : 0);
   writeSetting(L"AlwaysOnTop", dialog->alwaysOnTop ? 1 : 0);
@@ -843,6 +996,10 @@ LRESULT CALLBACK settingsProcedure(HWND window, UINT message,
       dialog->alwaysOnTop = !dialog->alwaysOnTop;
     } else if (PtInRect(&AutostartHit, point)) {
       dialog->autostart = !dialog->autostart;
+    } else if (PtInRect(&FullSpeedHit, point)) {
+      dialog->fullSpeedGuard = !dialog->fullSpeedGuard;
+    } else if (PtInRect(&ActionField, point)) {
+      dialog->criticalAction = chooseAction(window, dialog->criticalAction);
     } else if (PtInRect(&CancelButton, point)) {
       closeDialog(dialog);
       return 0;
@@ -875,6 +1032,8 @@ void showSettings(Gui *gui) {
   dialog.minimizeToTray = gui->minimizeToTray;
   dialog.alwaysOnTop = gui->alwaysOnTop;
   dialog.autostart = gui->autostart;
+  dialog.fullSpeedGuard = gui->shared.fullSpeedGuard.load();
+  dialog.criticalAction = gui->shared.criticalAction.load();
   RECT owner;
   GetWindowRect(gui->window, &owner);
   const RECT size = windowRect(DialogStyle, DialogWidth, DialogHeight);
@@ -931,7 +1090,8 @@ void click(Gui *gui, POINT point) {
   Shared &shared = gui->shared;
   const bool enabled = shared.connected.load() && !shared.busy.load()
                        && shared.request.load() < 0
-                       && !shared.timedRunning.load();
+                       && !shared.timedRunning.load()
+                       && !shared.emergency.load();
   commitField(gui);
   SetFocus(gui->window);
 

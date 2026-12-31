@@ -46,8 +46,10 @@ Keep these when you change the code:
 | Verify | The speed is measured after the ramp. A value out of range restores 100%. |
 | Recovery | The startup sequence runs only if a probe finds a value missing. |
 | Hold mode | It stops writing after a failed write. |
+| Coolant emergency | At 55 °C the GUI writes 100% and retries every 30 s. |
 
-The GUI writes without a click when hold mode or timed mode is enabled.
+The GUI writes without a click when hold mode or timed mode is enabled, or the
+coolant reaches 55 °C.
 
 ### Recovery
 

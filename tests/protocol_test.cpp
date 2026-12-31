@@ -1,6 +1,7 @@
 // Copyright 2026 Thomas Poechtrager
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "emergency.h"
 #include "protocol.h"
 #include "schedule.h"
 
@@ -101,5 +102,15 @@ int main() {
         "clock minutes");
   check(!iclinkctl::parseClock(L"2400", &minute)
         && !iclinkctl::parseClock(L"1260", &minute), "clock range");
+
+  iclinkctl::TemperatureLatch latch(550, 500, std::chrono::seconds(3));
+  const std::chrono::steady_clock::time_point start;
+  const std::chrono::seconds second(1);
+  check(!latch.update(549, start) && !latch.update(550, start)
+        && !latch.update(550, start + 2 * second), "latch delay");
+  check(latch.update(550, start + 3 * second), "latch trigger");
+  check(latch.update(500, start + 4 * second), "latch hysteresis");
+  check(!latch.update(499, start + 5 * second)
+        && !latch.update(549, start + 60 * second), "latch release");
   return failures ? 1 : 0;
 }

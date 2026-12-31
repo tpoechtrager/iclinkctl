@@ -88,11 +88,17 @@ Start `iclinkctl-gui.exe`. It follows the Windows light or dark mode.
 - **Timed mode**: runs the pump at a separate speed during a daily time window
   and restores the target afterwards. Select a time or the speed, type digits
   such as `2230`, and press Enter. The target is locked during the window.
+- **Coolant emergency** (in Settings): at 55 °C the pump runs at 100%, and the
+  previous speed returns below 50 °C. On by default. At 60 °C for 10 seconds,
+  the GUI can shut Windows down or enter standby. Off by default. A shutdown
+  closes all programs after 30 seconds, without saving; `shutdown /a` aborts
+  it.
 - **Settings** (gear icon): refresh rate, minimize to the notification area,
-  always on top and start with Windows.
+  always on top, start with Windows and the coolant emergency actions.
 
-Hold and timed mode only work while the GUI is running. Settings are stored per
-user in the registry.
+Hold mode, timed mode and the emergency actions only work while the GUI is
+running and connected to the hub. They do not replace the protection of your
+mainboard. Settings are stored per user in the registry.
 
 ## Commands
 

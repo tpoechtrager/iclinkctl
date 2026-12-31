@@ -68,7 +68,8 @@ GUI_SOURCES = $(SRC_DIR)/gui_main.cpp $(SRC_DIR)/iclinkctl.cpp
 RESOURCE = assets/iclinkctl.rc
 
 $(BUILD_DIR)/windows/src/gui_main.o: $(SRC_DIR)/gui_main.cpp \
-		$(SRC_DIR)/schedule.h $(SRC_DIR)/iclinkctl.h $(SRC_DIR)/protocol.h
+		$(SRC_DIR)/emergency.h $(SRC_DIR)/schedule.h \
+		$(SRC_DIR)/iclinkctl.h $(SRC_DIR)/protocol.h
 	@mkdir -p $(@D)
 	$(CROSS_COMPILE)g++ $(CPPFLAGS) $(CXXFLAGS) -DUNICODE -D_UNICODE \
 		-isystem $(LIBUSB_ROOT)/include -c $< -o $@
@@ -82,7 +83,8 @@ $(BIN_DIR)/iclinkctl-gui.exe: \
 		-static-libgcc -static-libstdc++ $^ \
 		$(LIBUSB_ROOT)/lib/libusb-1.0.a -lsetupapi -lcfgmgr32 \
 		-lole32 -ladvapi32 -lws2_32 -lwinusb -luuid \
-		-luser32 -lgdi32 -lgdiplus -ldwmapi -lshell32 -ladvapi32 -o $@
+		-luser32 -lgdi32 -lgdiplus -ldwmapi -lshell32 -ladvapi32 \
+		-lpowrprof -o $@
 
 $(BUILD_DIR)/windows/iclinkctl.res: $(RESOURCE) assets/iclinkctl.ico
 	@mkdir -p $(@D)
